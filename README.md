@@ -41,7 +41,7 @@ A profile holds any number of signers, each created under a tag. No tool returns
 | `create_signer` | `{tag, requireTouchId?}` | the new signer, or the existing one with that tag after checking its key is still there |
 | `identity` | `{signer, issuer?, audience?, scope?}` | Opaque five-minute token, headers and expiry; scope is a string defaulting to `all` |
 | `sign_execution` | `{signer, signing}` | A signature over backend-prepared bytes, plus a ready-to-send request when a submission template is supplied |
-| `sign_and_submit` | `{signer, signing, wait?, waitMs?, apiBase?}` | Signs like `sign_execution`, posts the signature to Tuyo and returns `{tag, signer, submitted, httpStatus, execution}`. The only tool that sends an HTTP request |
+| `sign_and_submit` | `{signer, signing, wait?, waitMs?}` | Signs like `sign_execution`, posts the signature to Tuyo and returns `{tag, signer, submitted, httpStatus, execution}`. The only tool that sends an HTTP request |
 | `sign_hash` | `{signer, hash}`, where `signer` is an address or a tag | `{tag, signer, hash, signature}` |
 | `get_status` | none | version, profile, key storage and update status |
 
@@ -200,7 +200,7 @@ as `sign_execution`, plus:
 | --- | --- | --- | --- |
 | `wait` | `--wait` / `--no-wait` | `true` | Wait up to 10 seconds for the execution to leave `submitted`; `false` sends `waitMs: 0` |
 | `waitMs` | `--wait-ms <0..=15000>` | | Milliseconds to wait; overrides `wait` |
-| `apiBase` | `--api-base <url>` | `TUYO_SIGNER_API_ISSUER`, else `https://api.tuyo.com` | API origin |
+| `apiBase` (CLI only) | `--api-base <url>` | `TUYO_SIGNER_API_ISSUER`, else `https://api.tuyo.com` | API origin. The MCP tool rejects it and always uses `TUYO_SIGNER_API_ISSUER` or the default, so the operator, not the caller, picks the destination |
 
 CLI flags override stdin: `--wait` / `--no-wait` replace stdin `wait` and `waitMs`, and
 `--wait-ms` takes precedence over both.
