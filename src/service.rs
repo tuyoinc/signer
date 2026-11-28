@@ -5,8 +5,12 @@ use serde::Serialize;
 use crate::backends::KeyStorage;
 use crate::error::{Result, SignerError};
 use crate::keys::{self, StoredKey};
-use crate::request::{self, IdentityInput, SignExecutionInput, SignedExecution, SignedIdentity};
+use crate::request::{
+    self, IdentityInput, SignAndSubmitInput, SignExecutionInput, SignedExecution, SignedIdentity,
+    SubmittedExecution,
+};
 use crate::state::{self, Signer, StateStore};
+use crate::submit;
 
 type Check = Box<dyn Fn() -> Result<()>>;
 type Approve = Box<dyn Fn(&str) -> Result<()>>;
@@ -138,6 +142,33 @@ impl Service {
             ),
         )?;
         input.signing.signed(signature, prepared, request::now()?)
+    }
+
+    /// The only operation that sends an HTTP request: the signed envelope goes to the pinned
+    /// API origin, never to a host taken from the envelope.
+    pub fn sign_and_submit(&self, input: &SignAndSubmitInput) -> Result<SubmittedExecution> {
+        let prepared = input.prepare(request::now()?)?;
+        let signature = self.sign_message_for(
+            &input.signer,
+            &prepared.prepared.message,
+            &format!(
+                "sign and submit {} bytes supplied by the backend",
+                prepared.prepared.message.len()
+            ),
+        )?;
+        prepared.check_expiry_after_approval(request::now()?)?;
+        let response = submit::submit_signed(
+            &prepared,
+            &signature.signature,
+            submit::request_timeout(prepared.wait_ms),
+        )?;
+        Ok(SubmittedExecution {
+            tag: signature.tag,
+            signer: signature.signer,
+            submitted: true,
+            http_status: response.http_status,
+            execution: response.execution,
+        })
     }
 
     fn find_signer(&self, wanted: &SignerRef) -> Result<Signer> {
@@ -412,6 +443,49 @@ pub mod tests {
             "touch_id_denied"
         );
         assert_eq!(f.approvals.borrow().len(), 1);
+    }
+
+    #[test]
+    fn sign_and_submit_asks_for_one_approval_and_sends_nothing_when_denied() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let mut f = fixture(dir.path(), StorageSetting::Auto, true, true);
+        f.service.create_signer("agent", true).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let input: SignAndSubmitInput = serde_json::from_value(serde_json::json!({
+            "signer":"agent", "wait":false,
+            "apiBase":format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port()),
+            "signing":{"version":1,"method":"personal_sign","encoding":"hex","data":"0x1234",
+                "submission":{"method":"POST","path":"/public/agent_executions/0f8e2c1a-3b4d-4e5f-8a9b-0c1d2e3f4a5b/submit",
+                    "body":{"signature":null}}},
+        }))
+        .unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            crate::submit::tests::read_request(&stream);
+            let body = r#"{"status":"submitted"}"#;
+            write!(
+                stream,
+                "HTTP/1.1 202 Accepted\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            listener
+        });
+        let output = f.service.sign_and_submit(&input).unwrap();
+        assert_eq!(output.http_status, 202);
+        assert_eq!(output.execution["status"], "submitted");
+        assert_eq!(f.approvals.borrow().len(), 1);
+        assert!(f.approvals.borrow()[0].contains("submit 2 bytes"));
+
+        let listener = server.join().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        f.service.hooks.approve = Box::new(|_| Err(SignerError::new("touch_id_denied", "denied")));
+        assert_eq!(
+            f.service.sign_and_submit(&input).unwrap_err().code,
+            "touch_id_denied"
+        );
+        assert!(listener.accept().is_err());
     }
 
     /// An in-memory credential store.

@@ -9,6 +9,7 @@ mod mcp;
 mod request;
 mod service;
 mod state;
+mod submit;
 mod touchid;
 mod update;
 
@@ -22,7 +23,7 @@ use serde_json::json;
 use backends::{FileBackend, KeyStorage, KeychainBackend, StorageSetting};
 use config::{Config, Overrides};
 use error::SignerError;
-use request::{IdentityInput, SignExecutionInput};
+use request::{IdentityInput, MAX_WAIT_MS, SignAndSubmitInput, SignExecutionInput};
 use service::{Hooks, Service};
 use state::StateStore;
 use update::Updater;
@@ -31,7 +32,7 @@ use update::Updater;
 #[command(
     name = "tuyo-signer",
     version,
-    about = "Offline signer for Tuyo agents. Signs identity assertions and operation hashes with locally stored keys."
+    about = "Local signer for Tuyo agents. Signs identity assertions and operation hashes with locally stored keys. Only sign-and-submit, status --check and update use the network."
 )]
 struct Cli {
     /// Profile name (TUYO_SIGNER_PROFILE, default "default").
@@ -91,6 +92,21 @@ enum Command {
     },
     /// Sign backend-prepared bytes offline. Read {signer, signing} JSON from stdin. Payload meaning is not checked.
     SignExecution,
+    /// Sign a backend-prepared execution and submit it to Tuyo's API. Read {signer, signing, wait?, waitMs?, apiBase?} JSON from stdin.
+    SignAndSubmit {
+        /// Wait up to 10 seconds for the execution to leave submitted. Replaces stdin wait and waitMs.
+        #[arg(long, conflicts_with = "no_wait")]
+        wait: bool,
+        /// Return as soon as the API accepts the submission. Replaces stdin wait and waitMs.
+        #[arg(long)]
+        no_wait: bool,
+        /// Milliseconds to wait, 0 to 15000. Takes precedence over --wait, --no-wait and stdin.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(0..=MAX_WAIT_MS))]
+        wait_ms: Option<u64>,
+        /// API origin; defaults to TUYO_SIGNER_API_ISSUER or https://api.tuyo.com.
+        #[arg(long)]
+        api_base: Option<String>,
+    },
     /// Show version, configuration and update status.
     Status {
         /// Check for a new release now.
@@ -178,6 +194,25 @@ fn run(cli: Cli) -> Result<(), SignerError> {
         }
         Command::SignExecution => {
             print(service.sign_execution(&read_input::<SignExecutionInput>()?)?)
+        }
+        Command::SignAndSubmit {
+            wait,
+            no_wait,
+            wait_ms,
+            api_base,
+        } => {
+            let mut input = read_input::<SignAndSubmitInput>()?;
+            if wait || no_wait {
+                input.wait = Some(wait);
+                input.wait_ms = None;
+            }
+            if wait_ms.is_some() {
+                input.wait_ms = wait_ms;
+            }
+            if api_base.is_some() {
+                input.api_base = api_base;
+            }
+            print(service.sign_and_submit(&input)?)
         }
         Command::Status { check } => {
             let check_error = if check {

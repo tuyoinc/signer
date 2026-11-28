@@ -1,17 +1,18 @@
+use std::borrow::Cow;
 use std::fmt;
 
 /// An error with a stable machine-readable code, safe to show to agents.
 /// Messages never contain key material, signatures or file contents.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignerError {
-    pub code: &'static str,
+    pub code: Cow<'static, str>,
     pub message: String,
 }
 
 impl SignerError {
-    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+    pub fn new(code: impl Into<Cow<'static, str>>, message: impl Into<String>) -> Self {
         Self {
-            code,
+            code: code.into(),
             message: message.into(),
         }
     }

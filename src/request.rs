@@ -6,11 +6,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::net::Ipv6Addr;
 use std::time::{SystemTime, UNIX_EPOCH};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 const LIFETIME_SECONDS: u64 = 300;
 const DEFAULT_ISSUER: &str = "https://api.tuyo.com/";
+pub const DEFAULT_API_BASE: &str = "https://api.tuyo.com";
+pub const DEFAULT_WAIT_MS: u64 = 10_000;
+pub const MAX_WAIT_MS: u64 = 15_000;
+pub const SUBMIT_EXPIRY_MARGIN_SECS: u64 = 10;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -212,14 +217,276 @@ impl SigningEnvelope {
 
 impl PreparedSigning {
     fn check_expiry(&self, now: u64) -> Result<()> {
-        if self.expires_at.is_some_and(|expiry| expiry <= now) {
-            return Err(SignerError::new(
-                "execution_expired",
-                "The signing envelope expired. Ask the backend for current signing instructions.",
-            ));
+        self.check_expiry_margin(now, 0)
+    }
+
+    pub fn check_expiry_margin(&self, now: u64, min_remaining_secs: u64) -> Result<()> {
+        if self
+            .expires_at
+            .is_some_and(|expiry| expiry.saturating_sub(now) <= min_remaining_secs)
+        {
+            let message = if min_remaining_secs > 0 {
+                "The signing envelope has expired or has 10 seconds or less remaining. Ask the backend for current signing instructions."
+            } else {
+                "The signing envelope expired. Ask the backend for current signing instructions."
+            };
+            return Err(SignerError::new("execution_expired", message));
         }
         Ok(())
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct SignAndSubmitInput {
+    pub signer: String,
+    pub signing: SigningEnvelope,
+    #[serde(default)]
+    pub wait: Option<bool>,
+    #[serde(default)]
+    pub wait_ms: Option<u64>,
+    #[serde(default)]
+    pub api_base: Option<String>,
+}
+
+pub struct PreparedSignAndSubmit {
+    pub prepared: PreparedSigning,
+    pub url: String,
+    pub is_https: bool,
+    pub wait_ms: u64,
+    pub headers: BTreeMap<String, String>,
+    pub body_template: serde_json::Map<String, Value>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubmittedExecution {
+    pub tag: String,
+    pub signer: String,
+    pub submitted: bool,
+    pub http_status: u16,
+    pub execution: Value,
+}
+
+impl SignAndSubmitInput {
+    pub fn prepare(&self, now: u64) -> Result<PreparedSignAndSubmit> {
+        let env_issuer = std::env::var("TUYO_SIGNER_API_ISSUER")
+            .ok()
+            .filter(|v| !v.is_empty());
+        self.prepare_with_env(now, env_issuer.as_deref())
+    }
+
+    pub fn prepare_with_env(
+        &self,
+        now: u64,
+        env_issuer: Option<&str>,
+    ) -> Result<PreparedSignAndSubmit> {
+        let wait_ms = resolve_wait_ms(self.wait, self.wait_ms)?;
+        let (origin, is_https) = resolve_api_origin(self.api_base.as_deref(), env_issuer)?;
+        let template = self
+            .signing
+            .submission
+            .as_ref()
+            .ok_or_else(|| invalid("signing.submission is required for sign_and_submit."))?;
+        if template.method != "POST" {
+            return Err(invalid(
+                "signing.submission.method must be POST for sign_and_submit.",
+            ));
+        }
+        let execution_id = extract_submit_execution_id(&template.path)?;
+        template.validate()?;
+        let prepared = self.signing.prepare(now)?;
+        prepared.check_expiry_margin(now, SUBMIT_EXPIRY_MARGIN_SECS)?;
+        let headers = template
+            .headers
+            .iter()
+            .filter(|(name, _)| !is_blocked_submit_header(name))
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
+        Ok(PreparedSignAndSubmit {
+            prepared,
+            url: format!("{origin}/public/agent_executions/{execution_id}/submit_signed"),
+            is_https,
+            wait_ms,
+            headers,
+            body_template: template.body.clone(),
+        })
+    }
+}
+
+impl PreparedSignAndSubmit {
+    pub fn check_expiry_after_approval(&self, now: u64) -> Result<()> {
+        self.prepared
+            .check_expiry_margin(now, SUBMIT_EXPIRY_MARGIN_SECS)
+    }
+
+    pub fn build_body(&self, signature: &str) -> serde_json::Map<String, Value> {
+        let mut body = self.body_template.clone();
+        body.insert("signature".into(), Value::String(signature.into()));
+        if self.wait_ms > 0 {
+            body.insert("waitMs".into(), Value::Number(self.wait_ms.into()));
+        } else {
+            body.remove("waitMs");
+        }
+        body
+    }
+}
+
+pub fn resolve_wait_ms(wait: Option<bool>, wait_ms: Option<u64>) -> Result<u64> {
+    match wait_ms {
+        Some(ms) if ms <= MAX_WAIT_MS => Ok(ms),
+        Some(_) => Err(invalid("waitMs must be between 0 and 15000.")),
+        None => Ok(if wait.unwrap_or(true) {
+            DEFAULT_WAIT_MS
+        } else {
+            0
+        }),
+    }
+}
+
+pub fn resolve_api_origin(
+    api_base: Option<&str>,
+    env_issuer: Option<&str>,
+) -> Result<(String, bool)> {
+    let raw = match api_base {
+        Some(base) => base,
+        None => env_issuer.unwrap_or(DEFAULT_API_BASE),
+    };
+    parse_api_origin(raw)
+}
+
+fn parse_api_origin(raw: &str) -> Result<(String, bool)> {
+    if raw.is_empty()
+        || raw.chars().any(|c| c.is_whitespace() || c.is_control())
+        || raw.contains(['?', '#', '@', '\\'])
+    {
+        return Err(invalid(
+            "apiBase must be an https:// origin (or http://localhost, http://127.0.0.1, http://[::1]) without credentials, path, query, or fragment.",
+        ));
+    }
+    let (scheme, is_https, rest) = if let Some(rest) = raw.strip_prefix("https://") {
+        ("https", true, rest)
+    } else if let Some(rest) = raw.strip_prefix("http://") {
+        ("http", false, rest)
+    } else {
+        return Err(invalid(
+            "apiBase must use https:// (or http:// only for localhost, 127.0.0.1, or [::1]).",
+        ));
+    };
+    let authority = rest.strip_suffix('/').unwrap_or(rest);
+    if authority.is_empty() || authority.contains('/') {
+        return Err(invalid(
+            "apiBase must be an origin without a path (optional trailing slash only).",
+        ));
+    }
+    let (host_lower, port) = parse_authority(authority)?;
+    if !is_https && !matches!(host_lower.as_str(), "localhost" | "127.0.0.1" | "[::1]") {
+        return Err(invalid(
+            "Plaintext http:// apiBase is only allowed for localhost, 127.0.0.1, or [::1].",
+        ));
+    }
+    let origin = match port {
+        Some(port) => format!("{scheme}://{host_lower}:{port}"),
+        None => format!("{scheme}://{host_lower}"),
+    };
+    Ok((origin, is_https))
+}
+
+fn parse_authority(authority: &str) -> Result<(String, Option<u16>)> {
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some((addr, after)) = rest.split_once(']') else {
+            return Err(invalid("apiBase contains an invalid IPv6 host."));
+        };
+        if addr.parse::<Ipv6Addr>().is_err() {
+            return Err(invalid("apiBase contains an invalid IPv6 host."));
+        }
+        let port = match after {
+            "" => None,
+            s => {
+                Some(parse_port(s.strip_prefix(':').ok_or_else(|| {
+                    invalid("apiBase contains an invalid port.")
+                })?)?)
+            }
+        };
+        return Ok((format!("[{}]", addr.to_ascii_lowercase()), port));
+    }
+    if authority.contains(['[', ']']) {
+        return Err(invalid("apiBase contains an invalid host."));
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port_str)) => (host, Some(parse_port(port_str)?)),
+        None => (authority, None),
+    };
+    if !is_valid_host(host) {
+        return Err(invalid("apiBase contains an invalid host."));
+    }
+    Ok((host.to_ascii_lowercase(), port))
+}
+
+fn parse_port(value: &str) -> Result<u16> {
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(invalid("apiBase contains an invalid port."));
+    }
+    let port: u16 = value
+        .parse()
+        .map_err(|_| invalid("apiBase contains an invalid port."))?;
+    if port == 0 {
+        return Err(invalid("apiBase port must be between 1 and 65535."));
+    }
+    Ok(port)
+}
+
+fn is_valid_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+        })
+}
+
+pub fn extract_submit_execution_id(path: &str) -> Result<&str> {
+    path.strip_prefix("/public/agent_executions/")
+        .and_then(|rest| rest.strip_suffix("/submit"))
+        .filter(|id| is_uuid(id))
+        .ok_or_else(|| {
+            invalid("signing.submission.path must match /public/agent_executions/<uuid>/submit.")
+        })
+}
+
+fn is_uuid(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    for (i, &b) in bytes.iter().enumerate() {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            if b != b'-' {
+                return false;
+            }
+        } else if !b.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn is_blocked_submit_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("host")
+        || name.eq_ignore_ascii_case("content-length")
+        || name.eq_ignore_ascii_case("transfer-encoding")
+        || name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("proxy-authorization")
+        || name.eq_ignore_ascii_case("cookie")
+        || name.eq_ignore_ascii_case("connection")
+        || name.eq_ignore_ascii_case("te")
+        || name.eq_ignore_ascii_case("upgrade")
+        || name.eq_ignore_ascii_case("content-type")
 }
 
 impl SubmissionTemplate {
@@ -503,5 +770,231 @@ mod tests {
             let template: SubmissionTemplate = serde_json::from_value(input).unwrap();
             assert!(template.validate().is_err());
         }
+    }
+
+    const EXECUTION: &str = "0f8e2c1a-3b4d-4e5f-8a9b-0c1d2e3f4a5b";
+
+    fn submit_input(patch: Value) -> SignAndSubmitInput {
+        let mut value = json!({
+            "signer":"agent", "signing":{
+                "version":1,"method":"personal_sign","encoding":"hex","data":"0x00ff",
+                "expiresAt":"2033-05-18T03:35:00Z",
+                "submission":{"method":"POST","path":format!("/public/agent_executions/{EXECUTION}/submit"),
+                    "headers":{"Idempotency-Key":"k","Authorization":"Bearer leaked","Host":"evil.example"},
+                    "body":{"signature":null,"context":"kept"}},
+            },
+        });
+        merge(&mut value, patch);
+        serde_json::from_value(value).unwrap()
+    }
+
+    fn merge(target: &mut Value, patch: Value) {
+        match (target, patch) {
+            (Value::Object(target), Value::Object(patch)) => {
+                for (key, value) in patch {
+                    merge(target.entry(key).or_insert(Value::Null), value);
+                }
+            }
+            (target, patch) => *target = patch,
+        }
+    }
+
+    #[test]
+    fn maps_a_submit_envelope_to_the_signed_endpoint_on_the_pinned_origin() {
+        let prepared = submit_input(json!({}))
+            .prepare_with_env(2000000000, None)
+            .unwrap();
+        assert_eq!(
+            prepared.url,
+            format!("https://api.tuyo.com/public/agent_executions/{EXECUTION}/submit_signed")
+        );
+        assert!(prepared.is_https);
+        assert_eq!(prepared.wait_ms, DEFAULT_WAIT_MS);
+        assert_eq!(
+            prepared.headers,
+            BTreeMap::from([("Idempotency-Key".into(), "k".into())])
+        );
+        let body = prepared.build_body("0xsig");
+        assert_eq!(
+            Value::Object(body),
+            json!({"signature":"0xsig","context":"kept","waitMs":10000})
+        );
+
+        let prepared = submit_input(json!({"apiBase":"http://127.0.0.1:8080/","wait":false}))
+            .prepare_with_env(2000000000, Some("https://ignored.example"))
+            .unwrap();
+        assert_eq!(
+            prepared.url,
+            format!("http://127.0.0.1:8080/public/agent_executions/{EXECUTION}/submit_signed")
+        );
+        assert!(!prepared.is_https);
+        assert!(!prepared.build_body("0xsig").contains_key("waitMs"));
+
+        let prepared = submit_input(json!({}))
+            .prepare_with_env(2000000000, Some("https://API.staging.tuyo.com/"))
+            .unwrap();
+        assert!(
+            prepared
+                .url
+                .starts_with("https://api.staging.tuyo.com/public/")
+        );
+    }
+
+    #[test]
+    fn rejects_submission_paths_other_than_an_execution_submit() {
+        let id = EXECUTION;
+        for path in [
+            format!("/public/agent_executions/{id}/submit_signed"),
+            format!("/public/agent_executions/{id}/submit?x=1"),
+            format!("/public/agent_executions/{id}/submit/"),
+            format!("/public/agent_executions/{id}/../submit"),
+            format!("/public/agent_executions/{}/submit", &id[..35]),
+            format!("/public/agent_executions/{}g/submit", &id[..35]),
+            format!("/public/agent_executions/{}/submit", id.replace('-', "_")),
+            format!("//evil.example/public/agent_executions/{id}/submit"),
+            format!("https://evil.example/public/agent_executions/{id}/submit"),
+            "/public/future_operations/finish".into(),
+        ] {
+            let error = submit_input(json!({"signing":{"submission":{"path":path}}}))
+                .prepare_with_env(2000000000, None)
+                .err()
+                .unwrap_or_else(|| panic!("accepted {path}"));
+            assert_eq!(error.code, "invalid_request");
+        }
+        for patch in [
+            json!({"signing":{"submission":{"method":"PUT"}}}),
+            json!({"signing":{"submission":{"body":{"signature":"0xfilled"}}}}),
+            json!({"signing":{"submission":Value::Null}}),
+        ] {
+            assert_eq!(
+                submit_input(patch)
+                    .prepare_with_env(2000000000, None)
+                    .err()
+                    .unwrap()
+                    .code,
+                "invalid_request"
+            );
+        }
+        let upper = EXECUTION.to_ascii_uppercase();
+        assert!(
+            submit_input(json!({"signing":{"submission":{"path":format!("/public/agent_executions/{upper}/submit")}}}))
+                .prepare_with_env(2000000000, None)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn pins_the_origin_to_https_or_loopback_without_credentials_paths_or_queries() {
+        for base in [
+            "http://api.tuyo.com",
+            "http://10.0.0.1",
+            "http://localhost.evil.example",
+            "http://127.0.0.2",
+            "ftp://api.tuyo.com",
+            "api.tuyo.com",
+            "https://user:pass@api.tuyo.com",
+            "https://api.tuyo.com@evil.example",
+            "https://api.tuyo.com/public",
+            "https://api.tuyo.com?x=1",
+            "https://api.tuyo.com#x",
+            "https://api.tuyo.com:0",
+            "https://api.tuyo.com:99999",
+            "https://api.tuyo.com:",
+            "https://api tuyo.com",
+            "https://api.tuyo.com\\evil",
+            "https://[::1",
+            "https://",
+            "",
+        ] {
+            assert!(
+                resolve_api_origin(Some(base), None).is_err(),
+                "accepted {base}"
+            );
+        }
+        for (base, origin, https) in [
+            ("https://api.tuyo.com", "https://api.tuyo.com", true),
+            ("https://api.tuyo.com/", "https://api.tuyo.com", true),
+            (
+                "https://api.tuyo.com:8443",
+                "https://api.tuyo.com:8443",
+                true,
+            ),
+            ("http://localhost:3000", "http://localhost:3000", false),
+            ("http://127.0.0.1", "http://127.0.0.1", false),
+            ("http://[::1]:9000/", "http://[::1]:9000", false),
+        ] {
+            assert_eq!(
+                resolve_api_origin(Some(base), None).unwrap(),
+                (origin.to_owned(), https)
+            );
+        }
+        // apiBase wins over the environment, which wins over the default.
+        assert_eq!(
+            resolve_api_origin(None, None).unwrap().0,
+            "https://api.tuyo.com"
+        );
+        assert_eq!(
+            resolve_api_origin(None, Some("http://localhost:1"))
+                .unwrap()
+                .0,
+            "http://localhost:1"
+        );
+        assert!(resolve_api_origin(Some("https://api.tuyo.com"), Some("bad")).is_ok());
+        assert!(resolve_api_origin(None, Some("http://evil.example")).is_err());
+    }
+
+    #[test]
+    fn resolves_wait_and_wait_ms() {
+        assert_eq!(resolve_wait_ms(None, None).unwrap(), DEFAULT_WAIT_MS);
+        assert_eq!(resolve_wait_ms(Some(true), None).unwrap(), DEFAULT_WAIT_MS);
+        assert_eq!(resolve_wait_ms(Some(false), None).unwrap(), 0);
+        assert_eq!(resolve_wait_ms(Some(false), Some(2500)).unwrap(), 2500);
+        assert_eq!(resolve_wait_ms(Some(true), Some(0)).unwrap(), 0);
+        assert_eq!(
+            resolve_wait_ms(None, Some(MAX_WAIT_MS)).unwrap(),
+            MAX_WAIT_MS
+        );
+        assert_eq!(
+            resolve_wait_ms(None, Some(MAX_WAIT_MS + 1))
+                .unwrap_err()
+                .code,
+            "invalid_request"
+        );
+        assert!(serde_json::from_value::<SignAndSubmitInput>(json!({
+            "signer":"agent","signing":{"version":1,"method":"personal_sign","encoding":"hex","data":"0x"},"waitMs":-1,
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn requires_more_than_ten_seconds_before_signing_and_after_approval() {
+        // expiresAt is 2000000100.
+        let expiring = json!({"signing":{"expiresAt":"2033-05-18T03:35:00Z"}});
+        assert!(
+            submit_input(expiring.clone())
+                .prepare_with_env(2000000089, None)
+                .is_ok()
+        );
+        for now in [2000000090, 2000000100, 2000000200] {
+            assert_eq!(
+                submit_input(expiring.clone())
+                    .prepare_with_env(now, None)
+                    .err()
+                    .unwrap()
+                    .code,
+                "execution_expired"
+            );
+        }
+        let prepared = submit_input(expiring)
+            .prepare_with_env(2000000000, None)
+            .unwrap();
+        assert!(prepared.check_expiry_after_approval(2000000089).is_ok());
+        assert_eq!(
+            prepared
+                .check_expiry_after_approval(2000000090)
+                .unwrap_err()
+                .code,
+            "execution_expired"
+        );
     }
 }

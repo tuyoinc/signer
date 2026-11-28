@@ -1,8 +1,8 @@
 # tuyo-signer
 
-An offline signer for Tuyo agents. It keeps secp256k1 keys in the operating system keychain, or in an owner-only file on hosts without one, and signs agent identity assertions and arbitrary backend-prepared bytes with `personal_sign` (EIP-191). It runs as an MCP server over stdio and as a command line tool.
+A local signer for Tuyo agents. It keeps secp256k1 keys in the operating system keychain, or in an owner-only file on hosts without one, and signs agent identity assertions and arbitrary backend-prepared bytes with `personal_sign` (EIP-191). It runs as an MCP server over stdio and as a command line tool.
 
-It is a single static binary of about 3.5 MB with no runtime to install. It never prepares operations, calls HTTP APIs or chain RPC, or broadcasts transactions. Signing and MCP make no network requests, including update checks. Only the explicit `status --check` and `update` commands access the internet.
+It is a single static binary of about 3.5 MB with no runtime to install. It never prepares operations, calls chain RPC or broadcasts transactions. `identity`, `sign_execution` and `sign_hash` are fully offline, and MCP never checks for updates. Only `sign_and_submit` / `sign-and-submit` (one POST to the configured Tuyo API origin) and the explicit `status --check` and `update` commands access the network.
 
 ## Install
 
@@ -41,12 +41,13 @@ A profile holds any number of signers, each created under a tag. No tool returns
 | `create_signer` | `{tag, requireTouchId?}` | the new signer, or the existing one with that tag after checking its key is still there |
 | `identity` | `{signer, issuer?, audience?, scope?}` | Opaque five-minute token, headers and expiry; scope is a string defaulting to `all` |
 | `sign_execution` | `{signer, signing}` | A signature over backend-prepared bytes, plus a ready-to-send request when a submission template is supplied |
+| `sign_and_submit` | `{signer, signing, wait?, waitMs?, apiBase?}` | Signs like `sign_execution`, posts the signature to Tuyo and returns `{tag, signer, submitted, httpStatus, execution}`. The only tool that sends an HTTP request |
 | `sign_hash` | `{signer, hash}`, where `signer` is an address or a tag | `{tag, signer, hash, signature}` |
 | `get_status` | none | version, profile, key storage and update status |
 
 A signer is `{tag, algorithm: "secp256k1", publicKey, address, storage, createdAt, requireTouchId?}`. `address` is what you register as the onchain signer. `storage` is `keychain` or `file`.
 
-Failed calls return `isError` with `{code, message}`. Codes include `signer_not_found`, `key_missing`, `wrong_key`, `storage_mismatch`, `keychain_unavailable`, `touch_id_denied`, `profile_busy`, `execution_expired`, `identity_expired` and `update_required`.
+Failed calls return `isError` with `{code, message}`. Codes include `signer_not_found`, `key_missing`, `wrong_key`, `storage_mismatch`, `keychain_unavailable`, `touch_id_denied`, `profile_busy`, `execution_expired`, `identity_expired` and `update_required`. `sign_and_submit` adds `submission_timeout`, `submission_network_error`, `submission_invalid_response`, `submission_rejected`, `submission_failed`, and the API's own `error.code` when it returns one.
 
 ## Command line
 
@@ -61,6 +62,8 @@ tuyo-signer identity --signer agent       # opaque five-minute token only
 tuyo-signer identity --signer agent --json # structured metadata and headers
 tuyo-signer identity --signer agent --scope all # optional string; API defines its meaning
 tuyo-signer sign-execution < signing-input.json
+tuyo-signer sign-and-submit < signing-input.json  # sign, submit and wait up to 10 s
+tuyo-signer sign-and-submit --no-wait < signing-input.json
 tuyo-signer sign-hash --signer agent --hash 0x…  # low-level hash signing
 tuyo-signer status --check                # version, storage, update status
 tuyo-signer update                        # install the latest release
@@ -99,16 +102,21 @@ A send or swap works as follows:
 2. Prepare with `POST /public/agent_executions`, OAuth, the identity header and a UUID
    `Idempotency-Key`. The body is `{ "podId": "<pod UUID>", "intent": <send or convert intent> }`.
    The API derives the manager from identity; OAuth alone cannot prepare an operation.
-3. Call `sign_execution({ signer: "agent", signing: preparedResponse.signing })`, or pass that
-   JSON on stdin to `tuyo-signer sign-execution`. The backend supplies the complete signing
-   envelope, including any submission instructions. The CLI signs the bytes once and returns
-   `signature`, plus a ready-to-send `request` when submission instructions are present.
-4. Send that request with OAuth and an unexpired identity header **from the same signer**.
-   Identity proves the caller's key; the separate operation signature authorizes the saved operation.
-5. Read `GET /public/agent_executions/<id>` with OAuth and identity until completion.
+3. Call `sign_and_submit({ signer: "agent", signing: preparedResponse.signing })`, or pass that
+   JSON on stdin to `tuyo-signer sign-and-submit`. It signs the bytes once and posts the signature
+   to the API (see [Sign and submit](#sign-and-submit)). A `200` means the execution left
+   `submitted`; a `202` means it is still in progress.
+4. After a `202`, a timeout or a network error, read `GET /public/agent_executions/<id>` with
+   OAuth and identity until completion. Do not prepare a replacement.
 
-Both signing tools are fully offline. Touch ID keys need approval for each identity signature
-and each operation signature. The signing envelope's expiry is separate from identity expiry.
+To send the submission yourself instead, call `sign_execution` with the same arguments (or
+`tuyo-signer sign-execution`). It works offline and returns `signature` plus a ready-to-send
+`request`; send that with OAuth and an unexpired identity header **from the same signer**.
+Identity proves the caller's key; the separate operation signature authorizes the saved operation.
+
+`identity` and `sign_execution` are fully offline. Touch ID keys need approval for each identity
+signature and each operation signature. The signing envelope's expiry is separate from identity
+expiry.
 
 Preserve the idempotency key and original intent after ambiguous preparation responses. Retry the
 same submitted execution or read status after an ambiguous submission. Refreshing identity does
@@ -167,7 +175,7 @@ against its authoritative operation, permissions, deadlines and replay protectio
 There is no operation-specific minimum time margin in this generic protocol. A backend may enforce
 its own stricter submission deadline, as manager execution does.
 
-`submission` is optional and never triggers networking. It accepts POST, PUT, PATCH or DELETE,
+In `sign_execution`, `submission` is optional and never triggers networking. It accepts POST, PUT, PATCH or DELETE,
 an origin-relative path (queries allowed; no host or fragment), optional headers, and a JSON body
 whose top-level `signature` is null. The CLI fills that field and preserves all other fields,
 adding JSON content type if absent. It returns the signature separately in all cases. With no
@@ -182,6 +190,46 @@ identity keeps its existing versioned protocol.
 
 The shared `tests/fixtures/execution-signing.json` vectors match the API's viem implementation
 for empty, binary and UTF-8 byte sequences, including decimal message-length boundaries.
+
+## Sign and submit
+
+`sign_and_submit` (CLI `sign-and-submit`, JSON on stdin) takes the same `signer` and `signing`
+as `sign_execution`, plus:
+
+| Field | CLI flag | Default | |
+| --- | --- | --- | --- |
+| `wait` | `--wait` / `--no-wait` | `true` | Wait up to 10 seconds for the execution to leave `submitted`; `false` sends `waitMs: 0` |
+| `waitMs` | `--wait-ms <0..=15000>` | | Milliseconds to wait; overrides `wait` |
+| `apiBase` | `--api-base <url>` | `TUYO_SIGNER_API_ISSUER`, else `https://api.tuyo.com` | API origin |
+
+CLI flags override stdin: `--wait` / `--no-wait` replace stdin `wait` and `waitMs`, and
+`--wait-ms` takes precedence over both.
+
+Before opening the key, it requires `signing.submission` with method `POST` and a path of
+exactly `/public/agent_executions/<uuid>/submit`, and it requires more than 10 seconds before
+`expiresAt`. It checks expiry again after key approval. The request goes to
+`<apiBase>/public/agent_executions/<uuid>/submit_signed`. The host always comes from `apiBase`,
+never from the envelope. `apiBase` must be an `https://` origin, or `http://localhost`,
+`http://127.0.0.1` or `http://[::1]` for local testing, with an optional port and no
+credentials, path, query or fragment. Redirects are not followed.
+
+The body is the template's `body` with `signature` filled and, when waiting, `waitMs` added. The
+signature authenticates the request, so no OAuth or identity header is sent. Template headers are
+passed through, except `Host`, `Content-Length`, `Transfer-Encoding`, `Authorization`, `Cookie`,
+`Content-Type` and hop-by-hop headers; `Content-Type` is always `application/json`. The request
+times out after `waitMs` plus 15 seconds and reads at most 256 KiB of response.
+
+On `200` or `202` it returns:
+
+```json
+{ "tag": "agent", "signer": "0x…", "submitted": true, "httpStatus": 200, "execution": { "…": "API response" } }
+```
+
+Other statuses fail with the API's `error.code` and `error.message` when present (`404` is
+opaque: an unknown execution and a wrong signature look the same), or `submission_rejected` /
+`submission_failed`. Timeouts and network errors fail with `submission_timeout` /
+`submission_network_error`; the execution may still have been submitted, so read it with
+`get_execution` instead of preparing a replacement. Errors never include the signature.
 
 ## Key storage
 
@@ -218,10 +266,10 @@ The profile lock is an OS file lock, released even if a process crashes. A secon
 | `TUYO_SIGNER_DATA_DIR` | `~/.local/share/tuyo/signer/<profile>` | Holds `state.json` (public metadata only) |
 | `TUYO_SIGNER_KEY_DIR` | `<data dir>/keys` | Key files |
 | `TUYO_SIGNER_KEY_STORAGE` | `auto` | `auto`, `keychain` or `file` |
-| `TUYO_SIGNER_API_ISSUER` | `https://api.tuyo.com/` | Issuer used to bind offline identity assertions |
+| `TUYO_SIGNER_API_ISSUER` | `https://api.tuyo.com/` | Issuer used to bind offline identity assertions, and the default `sign_and_submit` API origin |
 | `TUYO_SIGNER_API_AUDIENCE` | `<issuer>public` | Public API resource URI used to bind identity assertions |
 | `TUYO_SIGNER_CACHE_DIR` | platform cache directory | Where the last verified release manifest is kept |
-| `HTTPS_PROXY`, `NO_PROXY` | | Used for update downloads; the system's CA certificates are trusted |
+| `HTTPS_PROXY`, `NO_PROXY` | | Used for update downloads and HTTPS submissions; the system's CA certificates are trusted |
 
 `--profile`, `--data-dir` and `--storage` override the first, second and fourth.
 

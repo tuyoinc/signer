@@ -7,18 +7,20 @@ use std::io::{BufRead, Write};
 use serde_json::{Map, Value, json};
 
 use crate::error::SignerError;
-use crate::request::{IdentityInput, SignExecutionInput};
+use crate::request::{IdentityInput, SignAndSubmitInput, SignExecutionInput};
 use crate::service::Service;
 use crate::update::{Updater, VERSION};
 
 const PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
-const INSTRUCTIONS: &str = "Offline Tuyo signer. Call identity with the original agent signer, then attach headers.Tuyo-Agent-Identity alongside OAuth on every manager request, including preparation, status and submission. Identity lasts five minutes and can be reused or refreshed for each request. For on-chain execution, also call sign_execution with the unchanged backend-provided signing envelope and the same signer; attach identity when sending its returned submission. Neither tool needs an OAuth credential. Identity proves the key, not approval of a transaction. Keys remain local; never request or reveal private keys. No signer tool sends HTTP requests or broadcasts; MCP never checks for updates online.";
+const INSTRUCTIONS: &str = "Local Tuyo signer. Call identity with the original agent signer, then attach headers.Tuyo-Agent-Identity alongside OAuth on every manager request, including preparation and status. Identity lasts five minutes and can be reused or refreshed for each request. For on-chain execution, prefer sign_and_submit with the unchanged backend-provided signing envelope and the same signer: it signs once and posts the signature to Tuyo's signature-authenticated submit_signed endpoint, waiting up to 10 seconds for finalization unless wait is false. A 202 or timeout means the execution is still in progress; read it with get_execution instead of preparing a replacement. sign_execution instead signs offline and returns a request to send yourself with OAuth and identity. Identity proves the key, not approval of a transaction. Keys remain local; never request or reveal private keys. Only sign_and_submit sends an HTTP request, and only to the configured Tuyo API origin; identity, sign_execution and sign_hash are offline, and MCP never checks for updates online.";
 
 struct Tool {
     name: &'static str,
     description: &'static str,
     read_only: bool,
+    /// Whether the tool reaches Tuyo's API.
+    open_world: bool,
     /// (name, JSON schema, required)
     params: &'static [(&'static str, &'static str, bool)],
 }
@@ -30,6 +32,9 @@ const TOUCH_ID: &str = r#"{"type":"boolean","description":"macOS only. Require T
 const ISSUER: &str = r#"{"type":"string","description":"Optional OAuth issuer override. Defaults to TUYO_SIGNER_API_ISSUER, or https://api.tuyo.com/. No URL is fetched."}"#;
 const AUDIENCE: &str = r#"{"type":"string","description":"Optional public API OAuth resource URI override. Defaults to TUYO_SIGNER_API_AUDIENCE, or issuer + public."}"#;
 const SCOPE: &str = r#"{"type":"string","default":"all","description":"Opaque scope signed unchanged; the API defines and enforces supported values. Defaults to all, adding no restriction to existing permissions."}"#;
+const WAIT: &str = r#"{"type":"boolean","default":true,"description":"Wait up to 10 seconds for the execution to leave submitted. false returns as soon as the API accepts the signature. Ignored when waitMs is given."}"#;
+const WAIT_MS: &str = r#"{"type":"integer","minimum":0,"maximum":15000,"description":"Milliseconds to wait for the execution to leave submitted, overriding wait. 0 returns immediately."}"#;
+const API_BASE: &str = r#"{"type":"string","description":"Optional API origin override, such as https://api.tuyo.com. Defaults to TUYO_SIGNER_API_ISSUER, or https://api.tuyo.com. Must be https, except http://localhost, http://127.0.0.1 or http://[::1]; no path, credentials, query or fragment."}"#;
 const SIGNING: &str = r#"{"type":"object","additionalProperties":false,"required":["version","method","encoding","data"],"properties":{"version":{"const":1},"method":{"const":"personal_sign"},"encoding":{"const":"hex"},"data":{"type":"string","pattern":"^0x([0-9a-fA-F]{2})*$","maxLength":131074},"expiresAt":{"type":"string","format":"date-time"},"submission":{"type":"object","additionalProperties":false,"required":["method","path","body"],"properties":{"method":{"enum":["POST","PUT","PATCH","DELETE"]},"path":{"type":"string","maxLength":4096,"description":"Origin-relative backend path; no host or fragment."},"headers":{"type":"object","additionalProperties":{"type":"string"}},"body":{"type":"object","required":["signature"],"properties":{"signature":{"type":"null"}},"additionalProperties":true}}}},"description":"Copy the complete signing object supplied by the backend. Signs data as exact bytes; it does not interpret or verify the operation's meaning. Optional submission instructions produce a ready-to-send request with body.signature filled."}"#;
 
 const TOOLS: &[Tool] = &[
@@ -37,24 +42,28 @@ const TOOLS: &[Tool] = &[
         name: "list_signers",
         description: "List every signer in this profile with its tag, public key, onchain address, key storage and creation time, without opening any key.",
         read_only: true,
+        open_world: false,
         params: &[],
     },
     Tool {
         name: "get_signer",
         description: "Read one signer by tag: its public key, onchain address, key storage and creation time, without opening the key.",
         read_only: true,
+        open_world: false,
         params: &[("tag", TAG, true)],
     },
     Tool {
         name: "create_signer",
         description: "Create a signer with a new key under a tag, or return the existing signer with that tag. A new key goes to the OS credential store, or to an owner-only key file on hosts without one. Returns only public metadata, including where the key is stored.",
         read_only: false,
+        open_world: false,
         params: &[("tag", TAG, true), ("requireTouchId", TOUCH_ID, false)],
     },
     Tool {
         name: "identity",
         description: "Prove possession of the original agent key offline. Pass only signer (tag or address); clock, protocol version and five-minute expiry are automatic. Returns an opaque token, scope, expiry and headers.Tuyo-Agent-Identity ready to attach alongside OAuth to every manager request, including preparation, status and submission. Optional scope is any string, signed unchanged and defaulting to all; the API defines and enforces supported values. Reuse until expiresAt or call again for each request. No OAuth credential, HTTP request data or server challenge is needed. This authenticates identity; on-chain execution still needs its separate operation signature from sign_execution. Nothing is sent or persisted. Touch ID keys require approval.",
         read_only: false,
+        open_world: false,
         params: &[
             ("signer", SIGNER, true),
             ("issuer", ISSUER, false),
@@ -66,18 +75,34 @@ const TOOLS: &[Tool] = &[
         name: "sign_execution",
         description: "Sign arbitrary backend-prepared bytes offline with the selected key using personal_sign. Pass signer and the backend's signing envelope unchanged. Returns signature and, when submission is provided, a request with body.signature filled. Does not parse execution IDs, status, chains or calldata and does not verify payload meaning. No OAuth credential is needed. Send the result with the backend's required authentication; manager flows also require identity from the same key. Nothing is sent. Touch ID keys require one approval.",
         read_only: false,
+        open_world: false,
         params: &[("signer", SIGNER, true), ("signing", SIGNING, true)],
+    },
+    Tool {
+        name: "sign_and_submit",
+        description: "Sign the backend's signing envelope with personal_sign and submit the signature directly to Tuyo, in one step. Pass signer and the envelope unchanged; signing.submission must be POST /public/agent_executions/<uuid>/submit. The signature is posted to /public/agent_executions/<uuid>/submit_signed on the configured API origin, never a host from the envelope; the signature authenticates the request, so no OAuth or identity header is needed. Waits up to 10 seconds for finalization by default. Returns httpStatus 200 when the execution left submitted, or 202 when it is still in progress, with the API's execution. After a 202, timeout or network error, read the execution with get_execution instead of preparing a replacement. Touch ID keys require one approval.",
+        read_only: false,
+        open_world: true,
+        params: &[
+            ("signer", SIGNER, true),
+            ("signing", SIGNING, true),
+            ("wait", WAIT, false),
+            ("waitMs", WAIT_MS, false),
+            ("apiBase", API_BASE, false),
+        ],
     },
     Tool {
         name: "sign_hash",
         description: "Sign a 32-byte hash, such as a UserOperation hash, using personal_sign (EIP-191) with the signer whose address or tag is given. Signers created with requireTouchId wait for the user to approve with Touch ID. Returns only the signer tag and address, the hash and the signature. Sign only a hash supplied by a trusted Tuyo flow for an operation the user requested. Does not authorize permissions, access HTTP APIs or broadcast transactions.",
         read_only: false,
+        open_world: false,
         params: &[("signer", SIGNER, true), ("hash", HASH, true)],
     },
     Tool {
         name: "get_status",
         description: "Read the signer's version, profile, default key storage and whether an update is available or required, without opening any key.",
         read_only: true,
+        open_world: false,
         params: &[],
     },
 ];
@@ -195,6 +220,11 @@ impl Server<'_> {
                     .map_err(|_| invalid("Check the sign_execution arguments and their types."))?;
                 to_value(self.service.sign_execution(&input)?)
             }
+            "sign_and_submit" => {
+                let input: SignAndSubmitInput = serde_json::from_value(Value::Object(args.clone()))
+                    .map_err(|_| invalid("Check the sign_and_submit arguments and their types."))?;
+                to_value(self.service.sign_and_submit(&input)?)
+            }
             "get_status" => {
                 let mut status = to_value(self.updater.status());
                 status["profile"] = json!(self.profile);
@@ -232,7 +262,7 @@ fn tool_json(tool: &Tool) -> Value {
             "readOnlyHint": tool.read_only,
             "destructiveHint": !tool.read_only,
             "idempotentHint": tool.name != "identity",
-            "openWorldHint": false,
+            "openWorldHint": tool.open_world,
         },
     })
 }
@@ -319,10 +349,25 @@ mod tests {
                 "create_signer",
                 "identity",
                 "sign_execution",
+                "sign_and_submit",
                 "sign_hash",
                 "get_status"
             ]
         );
+
+        for tool in tools["result"]["tools"].as_array().unwrap() {
+            let networked = tool["name"] == "sign_and_submit";
+            assert_eq!(tool["annotations"]["openWorldHint"], networked);
+            if networked {
+                assert_eq!(tool["annotations"]["readOnlyHint"], false);
+                assert_eq!(tool["annotations"]["destructiveHint"], true);
+                assert_eq!(tool["annotations"]["idempotentHint"], true);
+                assert_eq!(
+                    tool["inputSchema"]["required"],
+                    json!(["signer", "signing"])
+                );
+            }
+        }
 
         let created = call(
             &server,
@@ -406,6 +451,27 @@ mod tests {
         assert_eq!(extra["result"]["isError"], true);
         assert!(
             extra["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("invalid_request")
+        );
+
+        let unsafe_submit = call(
+            &server,
+            11,
+            "tools/call",
+            json!({
+                "name":"sign_and_submit", "arguments":{
+                    "signer":"agent", "apiBase":"http://evil.example", "signing":{
+                        "version":1,"method":"personal_sign","encoding":"hex","data":"0x00",
+                        "submission":{"method":"POST","path":"/public/agent_executions/0f8e2c1a-3b4d-4e5f-8a9b-0c1d2e3f4a5b/submit", "body":{"signature":null}},
+                    },
+                },
+            }),
+        );
+        assert_eq!(unsafe_submit["result"]["isError"], true);
+        assert!(
+            unsafe_submit["result"]["content"][0]["text"]
                 .as_str()
                 .unwrap()
                 .contains("invalid_request")
