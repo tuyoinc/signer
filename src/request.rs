@@ -13,7 +13,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 const LIFETIME_SECONDS: u64 = 300;
 const DEFAULT_ISSUER: &str = "https://api.tuyo.com/";
 pub const DEFAULT_API_BASE: &str = "https://api.tuyo.com";
-pub const DEFAULT_WAIT_MS: u64 = 10_000;
+pub const DEFAULT_WAIT_MS: u64 = 3_000;
 pub const MAX_WAIT_MS: u64 = 15_000;
 pub const SUBMIT_EXPIRY_MARGIN_SECS: u64 = 10;
 
@@ -817,7 +817,7 @@ mod tests {
         let body = prepared.build_body("0xsig");
         assert_eq!(
             Value::Object(body),
-            json!({"signature":"0xsig","context":"kept","waitMs":10000})
+            json!({"signature":"0xsig","context":"kept","waitMs":3000})
         );
 
         let prepared = submit_input(json!({"apiBase":"http://127.0.0.1:8080/","wait":false}))

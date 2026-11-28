@@ -62,7 +62,7 @@ tuyo-signer identity --signer agent       # opaque five-minute token only
 tuyo-signer identity --signer agent --json # structured metadata and headers
 tuyo-signer identity --signer agent --scope all # optional string; API defines its meaning
 tuyo-signer sign-execution < signing-input.json
-tuyo-signer sign-and-submit < signing-input.json  # sign, submit and wait up to 10 s
+tuyo-signer sign-and-submit < signing-input.json  # sign, submit and wait up to 3 s
 tuyo-signer sign-and-submit --no-wait < signing-input.json
 tuyo-signer sign-hash --signer agent --hash 0x…  # low-level hash signing
 tuyo-signer status --check                # version, storage, update status
@@ -198,7 +198,7 @@ as `sign_execution`, plus:
 
 | Field | CLI flag | Default | |
 | --- | --- | --- | --- |
-| `wait` | `--wait` / `--no-wait` | `true` | Wait up to 10 seconds for the execution to leave `submitted`; `false` sends `waitMs: 0` |
+| `wait` | `--wait` / `--no-wait` | `true` | Wait up to 3 seconds for the execution to leave `submitted`; `false` returns immediately without waiting |
 | `waitMs` | `--wait-ms <0..=15000>` | | Milliseconds to wait; overrides `wait` |
 | `apiBase` | `--api-base <url>` | `TUYO_SIGNER_API_ISSUER`, else `https://api.tuyo.com` | API origin |
 

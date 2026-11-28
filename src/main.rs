@@ -95,7 +95,7 @@ enum Command {
     SignExecution,
     /// Sign a backend-prepared execution and submit it to Tuyo's API. Read {signer, signing, wait?, waitMs?, apiBase?} JSON from stdin.
     SignAndSubmit {
-        /// Wait up to 10 seconds for the execution to leave submitted. Replaces stdin wait and waitMs.
+        /// Wait up to 3 seconds for the execution to leave submitted. Replaces stdin wait and waitMs.
         #[arg(long, conflicts_with = "no_wait")]
         wait: bool,
         /// Return as soon as the API accepts the submission. Replaces stdin wait and waitMs.

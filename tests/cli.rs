@@ -389,7 +389,7 @@ fn signs_and_submits_and_waits_for_finalization() {
         Some(base.strip_prefix("http://").unwrap())
     );
     assert_eq!(header(&received, "x-trace"), Some("t1"));
-    assert_eq!(received.body["waitMs"], 10000);
+    assert_eq!(received.body["waitMs"], 3000);
     assert_eq!(received.body["opaqueContext"], "retained");
 
     let result: Value = serde_json::from_slice(&output.stdout).unwrap();
