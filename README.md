@@ -269,7 +269,7 @@ The profile lock is an OS file lock, released even if a process crashes. A secon
 | `TUYO_SIGNER_API_ISSUER` | `https://api.tuyo.com/` | Issuer used to bind offline identity assertions, and the default `sign_and_submit` API origin |
 | `TUYO_SIGNER_API_AUDIENCE` | `<issuer>public` | Public API resource URI used to bind identity assertions |
 | `TUYO_SIGNER_CACHE_DIR` | platform cache directory | Where the last verified release manifest is kept |
-| `HTTPS_PROXY`, `NO_PROXY` | | Used for update downloads and HTTPS submissions; the system's CA certificates are trusted |
+| `HTTPS_PROXY`, `ALL_PROXY`, `HTTP_PROXY`, `NO_PROXY` | | Used for update downloads and HTTPS submissions, tried in that order; SOCKS proxies are skipped. `NO_PROXY` hosts connect directly. The system's CA certificates are trusted |
 
 `--profile`, `--data-dir` and `--storage` override the first, second and fourth.
 

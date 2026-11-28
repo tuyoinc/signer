@@ -7,6 +7,7 @@ use ureq::tls::{RootCerts, TlsConfig};
 use zeroize::Zeroizing;
 
 use crate::error::{Result, SignerError};
+use crate::proxy::https_proxy_from_env;
 use crate::request::{PreparedSignAndSubmit, is_blocked_submit_header};
 use crate::update::VERSION;
 
@@ -76,7 +77,7 @@ pub fn submit_signed(
         .max_redirects(0)
         .https_only(prepared.is_https)
         .proxy(if prepared.is_https {
-            ureq::Proxy::try_from_env()
+            https_proxy_from_env()
         } else {
             None
         })

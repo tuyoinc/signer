@@ -6,6 +6,7 @@ mod error;
 mod fsutil;
 mod keys;
 mod mcp;
+mod proxy;
 mod request;
 mod service;
 mod state;
