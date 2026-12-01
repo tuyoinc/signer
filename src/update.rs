@@ -297,7 +297,7 @@ fn download(url: &str) -> Result<Vec<u8>> {
     use ureq::tls::{RootCerts, TlsConfig};
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(120)))
-        .proxy(ureq::Proxy::try_from_env())
+        .proxy(crate::proxy::https_proxy_from_env())
         .tls_config(
             TlsConfig::builder()
                 .root_certs(RootCerts::PlatformVerifier)
