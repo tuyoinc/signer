@@ -251,10 +251,10 @@ pub struct SignAndSubmitInput {
 
 pub struct PreparedSignAndSubmit {
     pub prepared: PreparedSigning,
+    pub execution_id: String,
     pub url: String,
     pub is_https: bool,
     pub wait_ms: u64,
-    pub headers: BTreeMap<String, String>,
     pub body_template: serde_json::Map<String, Value>,
 }
 
@@ -297,18 +297,12 @@ impl SignAndSubmitInput {
         template.validate()?;
         let prepared = self.signing.prepare(now)?;
         prepared.check_expiry_margin(now, SUBMIT_EXPIRY_MARGIN_SECS)?;
-        let headers = template
-            .headers
-            .iter()
-            .filter(|(name, _)| !is_blocked_submit_header(name))
-            .map(|(name, value)| (name.clone(), value.clone()))
-            .collect();
         Ok(PreparedSignAndSubmit {
             prepared,
+            execution_id: execution_id.to_owned(),
             url: format!("{origin}/public/agent_executions/{execution_id}/submit_signed"),
             is_https,
             wait_ms,
-            headers,
             body_template: template.body.clone(),
         })
     }
@@ -474,19 +468,6 @@ fn is_uuid(value: &str) -> bool {
         }
     }
     true
-}
-
-pub fn is_blocked_submit_header(name: &str) -> bool {
-    name.eq_ignore_ascii_case("host")
-        || name.eq_ignore_ascii_case("content-length")
-        || name.eq_ignore_ascii_case("transfer-encoding")
-        || name.eq_ignore_ascii_case("authorization")
-        || name.eq_ignore_ascii_case("proxy-authorization")
-        || name.eq_ignore_ascii_case("cookie")
-        || name.eq_ignore_ascii_case("connection")
-        || name.eq_ignore_ascii_case("te")
-        || name.eq_ignore_ascii_case("upgrade")
-        || name.eq_ignore_ascii_case("content-type")
 }
 
 impl SubmissionTemplate {
@@ -810,10 +791,7 @@ mod tests {
         );
         assert!(prepared.is_https);
         assert_eq!(prepared.wait_ms, DEFAULT_WAIT_MS);
-        assert_eq!(
-            prepared.headers,
-            BTreeMap::from([("Idempotency-Key".into(), "k".into())])
-        );
+        assert_eq!(prepared.execution_id, EXECUTION);
         let body = prepared.build_body("0xsig");
         assert_eq!(
             Value::Object(body),

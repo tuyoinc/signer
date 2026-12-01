@@ -338,7 +338,8 @@ fn submit_input(api_base: &str) -> Value {
             "version":1, "method":"personal_sign", "encoding":"hex", "data":"0x00ff801234",
             "expiresAt":expires,
             "submission":{"method":"POST","path":format!("/public/agent_executions/{EXECUTION}/submit"),
-                "headers":{"Content-Type":"text/plain","Authorization":"Bearer leaked","Host":"evil.example","X-Trace":"t1"},
+                "headers":{"Content-Type":"text/plain","Authorization":"Bearer leaked","Host":"evil.example",
+                    "Tuyo-Agent-Identity":"private assertion","X-Trace":"t1"},
                 "body":{"signature":null,"opaqueContext":"retained"}},
         },
     })
@@ -368,8 +369,10 @@ fn header<'a>(received: &'a Received, name: &str) -> Option<&'a str> {
 #[test]
 fn signs_and_submits_and_waits_for_finalization() {
     let dir = created_signer();
-    let execution = json!({"id":EXECUTION,"status":"completed","transactionHash":"0xabc"});
-    let (base, server) = mock_api("200 OK", execution.clone());
+    let execution = json!({"id":EXECUTION,"status":"succeeded","transactionHash":format!("0x{}", "ab".repeat(32))});
+    let mut legacy_response = execution.clone();
+    legacy_response["intent"] = json!({"memo":"private"});
+    let (base, server) = mock_api("200 OK", legacy_response);
     let input = submit_input(&base);
     let output = json_command(dir.path(), "sign-and-submit", &input);
     assert!(
@@ -388,7 +391,8 @@ fn signs_and_submits_and_waits_for_finalization() {
         header(&received, "host"),
         Some(base.strip_prefix("http://").unwrap())
     );
-    assert_eq!(header(&received, "x-trace"), Some("t1"));
+    assert_eq!(header(&received, "tuyo-agent-identity"), None);
+    assert_eq!(header(&received, "x-trace"), None);
     assert_eq!(received.body["waitMs"], 3000);
     assert_eq!(received.body["opaqueContext"], "retained");
 
@@ -416,7 +420,7 @@ fn signs_and_submits_and_waits_for_finalization() {
 #[test]
 fn returns_202_when_the_execution_is_still_submitted() {
     let dir = created_signer();
-    let execution = json!({"id":EXECUTION,"status":"submitted"});
+    let execution = json!({"id":EXECUTION,"status":"submitted","transactionHash":null});
     let (base, server) = mock_api("202 Accepted", execution.clone());
     let mut input = submit_input("https://ignored.example");
     input["waitMs"] = json!(15000);

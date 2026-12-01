@@ -2,13 +2,14 @@
 
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use ureq::tls::{RootCerts, TlsConfig};
 use zeroize::Zeroizing;
 
 use crate::error::{Result, SignerError};
+use crate::keys::parse_hash;
 use crate::proxy::https_proxy_from_env;
-use crate::request::{PreparedSignAndSubmit, is_blocked_submit_header};
+use crate::request::PreparedSignAndSubmit;
 use crate::update::VERSION;
 
 pub const MAX_RESPONSE_BYTES: u64 = 256 * 1024;
@@ -90,25 +91,19 @@ pub fn submit_signed(
         .build()
         .into();
 
-    let mut request = agent
+    let mut response = agent
         .post(&prepared.url)
-        .header("Content-Type", "application/json");
-    for (name, value) in &prepared.headers {
-        if !is_blocked_submit_header(name) {
-            request = request.header(name.as_str(), value.as_str());
-        }
-    }
-
-    let mut response = request
+        .header("Content-Type", "application/json")
         .send(body_bytes.as_slice())
         .map_err(map_transport_error)?;
     let status = response.status().as_u16();
     let raw_body = read_bounded_body(&mut response);
 
     if status == 200 || status == 202 {
-        let bytes = raw_body.ok_or_else(|| invalid_accepted_response(status))?;
-        let execution: Value =
-            serde_json::from_slice(&bytes).map_err(|_| invalid_accepted_response(status))?;
+        let execution = raw_body
+            .as_deref()
+            .and_then(|bytes| execution_receipt(bytes, &prepared.execution_id))
+            .ok_or_else(|| invalid_accepted_response(status))?;
         return Ok(SubmitResponse {
             http_status: status,
             execution,
@@ -116,6 +111,28 @@ pub fn submit_signed(
     }
 
     Err(map_http_error(status, raw_body.as_deref(), signature))
+}
+
+fn execution_receipt(bytes: &[u8], expected_id: &str) -> Option<Value> {
+    let body: Value = serde_json::from_slice(bytes).ok()?;
+    let id = body.get("id")?.as_str()?;
+    let status = body.get("status")?.as_str()?;
+    if !id.eq_ignore_ascii_case(expected_id)
+        || !matches!(
+            status,
+            "submitted" | "settling" | "succeeded" | "failed" | "expired" | "refunded"
+        )
+    {
+        return None;
+    }
+    let hash = match body.get("transactionHash")? {
+        Value::Null => None,
+        Value::String(hash) if parse_hash(hash).is_some() => Some(hash),
+        _ => return None,
+    };
+
+    // Older API responses can also contain the full managed intent.
+    Some(json!({ "id": id, "status": status, "transactionHash": hash }))
 }
 
 fn read_bounded_body(response: &mut ureq::http::Response<ureq::Body>) -> Option<Vec<u8>> {
@@ -148,7 +165,7 @@ fn invalid_accepted_response(status: u16) -> SignerError {
     SignerError::new(
         "submission_invalid_response",
         format!(
-            "The API accepted the submission (HTTP {status}), but the response body was invalid JSON or exceeded 256 KiB. Check its status with get_execution instead of preparing a replacement."
+            "The API returned HTTP {status} without a valid receipt for this execution. Check its status with get_execution before preparing a replacement."
         ),
     )
 }
@@ -253,15 +270,16 @@ fn sanitize_api_message(raw: &str, signature: &str) -> Option<String> {
 pub mod tests {
     use super::*;
     use crate::request::SignAndSubmitInput;
-    use serde_json::json;
     use std::io::{Read, Write};
     use std::net::TcpListener;
+
+    const EXECUTION: &str = "0f8e2c1a-3b4d-4e5f-8a9b-0c1d2e3f4a5b";
 
     fn prepared(port: u16) -> PreparedSignAndSubmit {
         let input: SignAndSubmitInput = serde_json::from_value(json!({
             "signer":"agent", "apiBase":format!("http://127.0.0.1:{port}"), "wait":false, "signing":{
                 "version":1,"method":"personal_sign","encoding":"hex","data":"0x00",
-                "submission":{"method":"POST","path":"/public/agent_executions/0f8e2c1a-3b4d-4e5f-8a9b-0c1d2e3f4a5b/submit",
+                "submission":{"method":"POST","path":format!("/public/agent_executions/{EXECUTION}/submit"),
                     "body":{"signature":null}},
             },
         }))
@@ -330,6 +348,37 @@ pub mod tests {
             assert_eq!(error.code, "submission_invalid_response");
             handle.join().unwrap();
         }
+    }
+
+    #[test]
+    fn rejects_invalid_or_unrelated_receipts_with_recovery_advice() {
+        for body in [
+            Value::Null,
+            json!([EXECUTION, "submitted", null]),
+            json!({"error":"unavailable"}),
+            json!({"id":"af8e2c1a-3b4d-4e5f-8a9b-0c1d2e3f4a5b","status":"succeeded","transactionHash":null}),
+            json!({"id":EXECUTION,"status":"unknown","transactionHash":null}),
+            json!({"id":EXECUTION,"status":"awaiting_signature","transactionHash":null}),
+            json!({"id":EXECUTION,"status":"submitted"}),
+            json!({"id":EXECUTION,"status":"succeeded","transactionHash":"0xabc"}),
+        ] {
+            let (port, handle) = serve_once(Some(http("200 OK", &body.to_string())));
+            let error =
+                submit_signed(&prepared(port), "0xsig", Duration::from_secs(5)).unwrap_err();
+            assert_eq!(error.code, "submission_invalid_response");
+            assert!(error.message.contains("get_execution"));
+            handle.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn preserves_the_terminal_status_from_a_no_wait_replay() {
+        let receipt = json!({"id":EXECUTION,"status":"succeeded","transactionHash":null});
+        let (port, handle) = serve_once(Some(http("202 Accepted", &receipt.to_string())));
+        let response = submit_signed(&prepared(port), "0xsig", Duration::from_secs(5)).unwrap();
+        assert_eq!(response.http_status, 202);
+        assert_eq!(response.execution, receipt);
+        handle.join().unwrap();
     }
 
     #[test]

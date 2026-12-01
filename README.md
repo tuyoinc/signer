@@ -104,10 +104,10 @@ A send or swap works as follows:
    The API derives the manager from identity; OAuth alone cannot prepare an operation.
 3. Call `sign_and_submit({ signer: "agent", signing: preparedResponse.signing })`, or pass that
    JSON on stdin to `tuyo-signer sign-and-submit`. It signs the bytes once and posts the signature
-   to the API (see [Sign and submit](#sign-and-submit)). A `200` means the execution left
-   `submitted`; a `202` means it is still in progress.
-4. After a `202`, a timeout or a network error, read `GET /public/agent_executions/<id>` with
-   OAuth and identity until completion. Do not prepare a replacement.
+   to the API and returns a receipt (see [Sign and submit](#sign-and-submit)).
+4. Read `execution.status`. If it is `submitted` or `settling`, use
+   `GET /public/agent_executions/<id>` with OAuth and identity to follow it to completion.
+   After a timeout or network error, check the same ID before preparing a replacement.
 
 To send the submission yourself instead, call `sign_execution` with the same arguments (or
 `tuyo-signer sign-execution`). It works offline and returns `signature` plus a ready-to-send
@@ -214,19 +214,22 @@ never from the envelope. `apiBase` must be an `https://` origin, or `http://loca
 credentials, path, query or fragment. Redirects are not followed.
 
 The body is the template's `body` with `signature` filled and, when waiting, `waitMs` added. The
-signature authenticates the request, so no OAuth or identity header is sent. Template headers are
-passed through, except `Host`, `Content-Length`, `Transfer-Encoding`, `Authorization`, `Cookie`,
-`Content-Type` and hop-by-hop headers; `Content-Type` is always `application/json`. The request
-times out after `waitMs` plus 15 seconds and reads at most 256 KiB of response.
+signature authenticates the request. The signer sets `Content-Type: application/json` itself and
+discards all submission template headers. The request times out after `waitMs` plus 15 seconds
+and reads at most 256 KiB of response.
 
-On `200` or `202` it returns:
+On `200` or `202`, the signer checks that the receipt belongs to the requested execution.
+A no-wait retry can return `202` with an already completed status. For example, a pending execution returns
 
 ```json
-{ "tag": "agent", "signer": "0x…", "submitted": true, "httpStatus": 200, "execution": { "…": "API response" } }
+{ "tag": "agent", "signer": "0x…", "submitted": true, "httpStatus": 202, "execution": { "id": "<execution UUID>", "status": "submitted", "transactionHash": null } }
 ```
 
-Other statuses fail with the API's `error.code` and `error.message` when present (`404` is
-opaque: an unknown execution and a wrong signature look the same), or `submission_rejected` /
+The receipt contains only the execution ID, status and transaction hash (null until known).
+Read the authenticated execution to retrieve payment details. An invalid or mismatched receipt
+returns `submission_invalid_response`. Other HTTP statuses fail with the API's `error.code` and
+`error.message` when present (`404` is opaque: an unknown execution and a wrong signature look
+the same), or `submission_rejected` /
 `submission_failed`. Timeouts and network errors fail with `submission_timeout` /
 `submission_network_error`; the execution may still have been submitted, so read it with
 `get_execution` instead of preparing a replacement. Errors never include the signature.

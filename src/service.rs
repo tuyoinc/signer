@@ -463,7 +463,7 @@ pub mod tests {
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             crate::submit::tests::read_request(&stream);
-            let body = r#"{"status":"submitted"}"#;
+            let body = r#"{"id":"0f8e2c1a-3b4d-4e5f-8a9b-0c1d2e3f4a5b","status":"submitted","transactionHash":null}"#;
             write!(
                 stream,
                 "HTTP/1.1 202 Accepted\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
